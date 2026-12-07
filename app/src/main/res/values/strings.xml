@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">SignMada</string>
+    <string name="onboarding_skip">Skip</string>
+    <string name="onboarding_title_prefix">Learn Malagasy</string>
+    <string name="onboarding_title_highlight">Sign Language</string>
+    <string name="onboarding_subtitle">Explore 871 authentic Malagasy signs with an interactive skeletal avatar and annotated signing videos.</string>
+    <string name="onboarding_cta">Start Learning</string>
+    <string name="onboarding_secondary">Browse Dictionary</string>
+    <string name="onboarding_footer">871 Malagasy Signs • 119 Annotated Videos</string>
+    <string name="home_greeting">Miarahaba!</string>
+    <string name="home_subtitle">SignMada Corpus</string>
+    <string name="search_placeholder">Search 871 Malagasy signs…</string>
+    <string name="featured_sign">Featured Sign</string>
+    <string name="view_all">VIEW ALL</string>
+    <string name="popular_signs">Sign Corpus</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_dictionary">Explore</string>
+    <string name="nav_saved">Saved</string>
+    <string name="nav_phrase">Sequence</string>
+    <string name="detail_timeline">Tracking &amp; Motion Details</string>
+    <string name="detail_play_sequence">Replay Sign</string>
+    <string name="detail_save">Save</string>
+    <string name="detail_saved">Saved</string>
+    <string name="detail_share">Share</string>
+</resources>

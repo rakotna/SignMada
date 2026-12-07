@@ -1,0 +1,8 @@
+{
+  "name": "SignMada",
+  "description": "Malagasy Sign Language dictionary and interactive 3D-scaled signing avatar with 871 signs and annotated videos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
