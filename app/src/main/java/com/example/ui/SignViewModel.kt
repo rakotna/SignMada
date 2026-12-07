@@ -9,6 +9,11 @@ import com.example.camera.SignHandMatcher
 import com.example.data.SignRepository
 import com.example.model.SignEntry
 import com.example.model.SignSequence
+import com.example.nlp.GeneratedMalagasyPhrase
+import com.example.nlp.MalagasyTextGenerator
+import com.example.nlp.MalagasyTopic
+import com.example.voice.OfflineVoiceEngine
+import com.example.voice.VoiceEngineState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +38,10 @@ data class SignUiState(
     val onboardingDone: Boolean? = null,
     val sequenceQueue: List<SignEntry> = emptyList(),
     val sequenceInput: String = "manahoana salama misaotra",
-    val unmatchedTokens: List<String> = emptyList()
+    val unmatchedTokens: List<String> = emptyList(),
+    val selectedGeneratorTopic: MalagasyTopic = MalagasyTopic.AUTO,
+    val generatedPhrases: List<GeneratedMalagasyPhrase> = emptyList(),
+    val nextWordSuggestions: List<String> = emptyList()
 ) {
     val totalVideoCount: Int get() = allSigns.count { it.hasVideo }
 }
@@ -55,6 +63,11 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SignRepository(application.applicationContext)
     val handMatcher = SignHandMatcher(application.applicationContext)
     val handAnalyzer = CameraHandAnalyzer(application.applicationContext, handMatcher)
+    private val textGenerator = MalagasyTextGenerator()
+    private val voiceEngine = OfflineVoiceEngine(application.applicationContext) { spoken ->
+        onSpokenTranscriptReceived(spoken)
+    }
+    val voiceState: StateFlow<VoiceEngineState> = voiceEngine.state
 
     private val _uiState = MutableStateFlow(SignUiState())
     val uiState: StateFlow<SignUiState> = _uiState.asStateFlow()
@@ -83,7 +96,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         preloadJob = viewModelScope.launch(Dispatchers.IO) {
             val startMs = SystemClock.elapsedRealtime()
             try {
-                _modelLoadState.value = ModelLoadState.Loading("Chargement des 869 signatures…", 0.30f)
+                _modelLoadState.value = ModelLoadState.Loading("Chargement des 869 signatures 64D…", 0.30f)
                 handMatcher.ensureLoaded()
                 _modelLoadState.value = ModelLoadState.Loading("Initialisation MediaPipe CPU…", 0.70f)
                 handAnalyzer.initialize()
@@ -100,6 +113,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         handAnalyzer.release()
+        voiceEngine.release()
     }
 
     private fun loadAll() {
@@ -132,12 +146,20 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                textGenerator.indexCorpus(catalog)
+                val initialGenerated = textGenerator.generatePhrases(
+                    topic = _uiState.value.selectedGeneratorTopic,
+                    seedInput = _uiState.value.sequenceInput
+                )
+
                 _uiState.update { state ->
                     val next = state.copy(
                         isLoading = false,
                         allSigns = catalog,
                         categories = categories,
-                        featuredSign = featured
+                        featuredSign = featured,
+                        generatedPhrases = initialGenerated,
+                        nextWordSuggestions = textGenerator.predictNextWords(state.sequenceInput)
                     )
                     applyFiltersAndSequence(next)
                 }
@@ -224,22 +246,95 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSequenceInputChange(input: String) {
         _uiState.update { state ->
-            applySequenceParsing(state.copy(sequenceInput = input))
+            applySequenceParsing(
+                state.copy(
+                    sequenceInput = input,
+                    nextWordSuggestions = textGenerator.predictNextWords(input)
+                )
+            )
         }
     }
 
     fun appendWordToSequence(entry: SignEntry) {
+        appendWordText(entry.word)
+    }
+
+    fun appendWordText(word: String) {
         _uiState.update { state ->
             val trimmed = state.sequenceInput.trim()
-            val updated = if (trimmed.isEmpty()) entry.word else "$trimmed ${entry.word}"
-            applySequenceParsing(state.copy(sequenceInput = updated))
+            val updated = if (trimmed.isEmpty()) word else "$trimmed $word"
+            applySequenceParsing(
+                state.copy(
+                    sequenceInput = updated,
+                    nextWordSuggestions = textGenerator.predictNextWords(updated)
+                )
+            )
         }
     }
 
     fun clearSequence() {
         _uiState.update { state ->
-            applySequenceParsing(state.copy(sequenceInput = ""))
+            applySequenceParsing(
+                state.copy(
+                    sequenceInput = "",
+                    nextWordSuggestions = textGenerator.predictNextWords("")
+                )
+            )
         }
+    }
+
+    fun onGeneratorTopicSelected(topic: MalagasyTopic) {
+        _uiState.update { state ->
+            state.copy(
+                selectedGeneratorTopic = topic,
+                generatedPhrases = textGenerator.generatePhrases(topic, state.sequenceInput)
+            )
+        }
+    }
+
+    fun generateMalagasyPhrases() {
+        _uiState.update { state ->
+            state.copy(
+                generatedPhrases = textGenerator.generatePhrases(
+                    topic = state.selectedGeneratorTopic,
+                    seedInput = state.sequenceInput
+                )
+            )
+        }
+    }
+
+    fun useGeneratedPhrase(phrase: GeneratedMalagasyPhrase) {
+        onSequenceInputChange(phrase.malagasyText)
+    }
+
+    fun onSpokenTranscriptReceived(rawSpoken: String) {
+        val normalized = textGenerator.normalizeSpokenToCorpus(rawSpoken)
+        if (normalized.isNotBlank()) {
+            _uiState.update { state ->
+                applySequenceParsing(
+                    state.copy(
+                        sequenceInput = normalized,
+                        nextWordSuggestions = textGenerator.predictNextWords(normalized),
+                        generatedPhrases = textGenerator.generatePhrases(
+                            topic = state.selectedGeneratorTopic,
+                            seedInput = normalized
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleVoiceListening() {
+        voiceEngine.startListening()
+    }
+
+    fun setVoiceLanguage(tag: String) {
+        voiceEngine.setLanguageTag(tag)
+    }
+
+    fun speakPhrase(text: String) {
+        voiceEngine.speak(text)
     }
 
     private fun applyFiltersAndSequence(state: SignUiState): SignUiState {

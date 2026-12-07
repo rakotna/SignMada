@@ -77,6 +77,7 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val featuredSequence by viewModel.featuredSequence.collectAsStateWithLifecycle()
     val modelLoadState by viewModel.modelLoadState.collectAsStateWithLifecycle()
+    val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     var currentTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
 
@@ -181,9 +182,17 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
 
                     MainTab.SEQUENCE -> SequenceScreen(
                         uiState = uiState,
+                        voiceState = voiceState,
                         loadSequence = { entry -> viewModel.getSequenceFor(entry) },
                         onSequenceInputChange = viewModel::onSequenceInputChange,
                         onClearSequence = viewModel::clearSequence,
+                        onAppendSuggestedWord = viewModel::appendWordText,
+                        onTopicSelected = viewModel::onGeneratorTopicSelected,
+                        onGeneratePhrases = viewModel::generateMalagasyPhrases,
+                        onUseGeneratedPhrase = viewModel::useGeneratedPhrase,
+                        onToggleVoiceMic = viewModel::toggleVoiceListening,
+                        onSelectVoiceLanguage = viewModel::setVoiceLanguage,
+                        onSpeakText = viewModel::speakPhrase,
                         onOpenSign = { entry ->
                             viewModel.openSign(entry.id)
                             navController.navigate("detail/${entry.id}")

@@ -6,16 +6,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+data class HandTrackSignature(
+    val motionMagnitude: Float,
+    val keyframes: Array<FloatArray> // 5 x 64
+)
 
 data class SignSignature(
     val id: String,
     val word: String,
     val category: String,
-    val leftKeyframes: Array<FloatArray>?,
-    val rightKeyframes: Array<FloatArray>?
+    val qualityWeight: Float,
+    val leftTrack: HandTrackSignature?,
+    val rightTrack: HandTrackSignature?
 )
 
 data class SignMatchCandidate(
@@ -43,9 +51,13 @@ class SignHandMatcher(private val context: Context) {
     @Volatile
     private var signatures: List<SignSignature> = emptyList()
 
-    private val historyBuffer = ArrayDeque<Pair<FloatArray?, FloatArray?>>(24)
+    private val historyBuffer = ArrayDeque<Pair<FloatArray?, FloatArray?>>(30)
+    private val voteWindow = ArrayDeque<String>(6)
+    private var smoothLeft: FloatArray? = null
+    private var smoothRight: FloatArray? = null
 
     val isLoaded: Boolean get() = signatures.isNotEmpty()
+    val signatureCount: Int get() = signatures.size
 
     suspend fun ensureLoaded() = withContext(Dispatchers.IO) {
         if (signatures.isNotEmpty()) return@withContext
@@ -53,7 +65,8 @@ class SignHandMatcher(private val context: Context) {
         val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
         val magic = ByteArray(4)
         buf.get(magic)
-        require(String(magic, Charsets.US_ASCII) == "SHND") { "Invalid hand_signatures.bin" }
+        val headerTag = String(magic, Charsets.US_ASCII)
+        require(headerTag == "SHN2") { "Invalid hand_signatures.bin format: $headerTag" }
 
         val count = buf.int
         val parsed = ArrayList<SignSignature>(count)
@@ -61,18 +74,20 @@ class SignHandMatcher(private val context: Context) {
             val id = readUtf8(buf)
             val word = readUtf8(buf)
             val category = readUtf8(buf)
+            val qualityWeight = buf.float
             val flags = buf.get().toInt() and 0xFF
             val hasLeft = (flags and 1) != 0
             val hasRight = (flags and 2) != 0
-            val leftKf = if (hasLeft) readKeyframes(buf) else null
-            val rightKf = if (hasRight) readKeyframes(buf) else null
+            val leftTrack = if (hasLeft) readTrack(buf) else null
+            val rightTrack = if (hasRight) readTrack(buf) else null
             parsed.add(
                 SignSignature(
                     id = id,
                     word = word,
                     category = category,
-                    leftKeyframes = leftKf,
-                    rightKeyframes = rightKf
+                    qualityWeight = qualityWeight,
+                    leftTrack = leftTrack,
+                    rightTrack = rightTrack
                 )
             )
         }
@@ -86,16 +101,23 @@ class SignHandMatcher(private val context: Context) {
         return String(bytes, Charsets.UTF_8)
     }
 
-    private fun readKeyframes(buf: ByteBuffer): Array<FloatArray> {
-        return Array(3) {
-            FloatArray(45) { buf.float }
+    private fun readTrack(buf: ByteBuffer): HandTrackSignature {
+        val motion = buf.float
+        val kf = Array(KEYFRAME_COUNT) {
+            FloatArray(DESCRIPTOR_DIM) { buf.float }
         }
+        return HandTrackSignature(motionMagnitude = motion, keyframes = kf)
     }
 
+    @Synchronized
     fun clearHistory() {
         historyBuffer.clear()
+        voteWindow.clear()
+        smoothLeft = null
+        smoothRight = null
     }
 
+    @Synchronized
     fun matchFrame(
         hands: List<List<NormalizedLandmark>>,
         handednessLabels: List<String>,
@@ -107,6 +129,11 @@ class SignHandMatcher(private val context: Context) {
             if (historyBuffer.isNotEmpty()) {
                 historyBuffer.removeFirst()
             }
+            if (historyBuffer.isEmpty()) {
+                smoothLeft = null
+                smoothRight = null
+                voteWindow.clear()
+            }
             return HandRecognitionFrame(
                 handsCount = 0,
                 overlays = emptyList(),
@@ -116,8 +143,8 @@ class SignHandMatcher(private val context: Context) {
             )
         }
 
-        var liveLeft: FloatArray? = null
-        var liveRight: FloatArray? = null
+        var rawLeft: FloatArray? = null
+        var rawRight: FloatArray? = null
         val overlays = ArrayList<DetectedHandOverlay>(hands.size)
 
         for (i in hands.indices) {
@@ -137,45 +164,68 @@ class SignHandMatcher(private val context: Context) {
             )
 
             val desc = buildDescriptor(pts) ?: continue
-            if (isRight && liveRight == null) {
-                liveRight = desc
-            } else if (!isRight && liveLeft == null) {
-                liveLeft = desc
-            } else if (liveLeft == null) {
-                liveLeft = desc
-            } else if (liveRight == null) {
-                liveRight = desc
+            if (isRight && rawRight == null) {
+                rawRight = desc
+            } else if (!isRight && rawLeft == null) {
+                rawLeft = desc
+            } else if (rawLeft == null) {
+                rawLeft = desc
+            } else if (rawRight == null) {
+                rawRight = desc
             }
         }
 
-        if (historyBuffer.size >= 24) {
+        // EMA smoothing suppresses frame-to-frame MediaPipe jitter
+        val liveLeft = emaSmooth(smoothLeft, rawLeft)?.also { smoothLeft = it }
+        val liveRight = emaSmooth(smoothRight, rawRight)?.also { smoothRight = it }
+
+        if (historyBuffer.size >= 30) {
             historyBuffer.removeFirst()
         }
         historyBuffer.addLast(Pair(liveLeft, liveRight))
 
-        val midIdx = historyBuffer.size / 2
-        val firstSample = historyBuffer.firstOrNull()
-        val midSample = historyBuffer.elementAtOrNull(midIdx)
-        val lastSample = historyBuffer.lastOrNull() ?: return HandRecognitionFrame(
-            handsCount = hands.size,
-            overlays = overlays,
-            candidates = emptyList(),
-            imageWidth = imageWidth,
-            imageHeight = imageHeight
-        )
+        val leftSeq = sampleFiveAnchors(historyBuffer.mapNotNull { it.first })
+        val rightSeq = sampleFiveAnchors(historyBuffer.mapNotNull { it.second })
 
+        if (leftSeq == null && rightSeq == null) {
+            return HandRecognitionFrame(
+                handsCount = hands.size,
+                overlays = overlays,
+                candidates = emptyList(),
+                imageWidth = imageWidth,
+                imageHeight = imageHeight
+            )
+        }
+
+        val leftMotion = computeMotion(leftSeq)
+        val rightMotion = computeMotion(rightSeq)
         val twoLiveHands = liveLeft != null && liveRight != null
-        val top = ArrayList<Pair<SignSignature, Float>>(4)
 
+        val top = ArrayList<Pair<SignSignature, Float>>(4)
         for (sig in signatures) {
-            val score = scoreSignature(sig, firstSample, midSample, lastSample, twoLiveHands)
-            if (score > 0.42f) {
-                insertTop(top, sig, score, maxCount = 3)
+            val rawScore = scoreSignature(
+                sig = sig,
+                leftSeq = leftSeq,
+                rightSeq = rightSeq,
+                leftMotion = leftMotion,
+                rightMotion = rightMotion,
+                twoLiveHands = twoLiveHands
+            )
+            // Apply quality weight + temporal consensus boost
+            val consensusBoost = if (voteWindow.count { it == sig.id } >= 2) 0.03f else 0f
+            val finalScore = rawScore * sig.qualityWeight + consensusBoost
+            if (finalScore > 0.45f) {
+                insertTop(top, sig, finalScore, maxCount = 3)
             }
         }
 
+        top.firstOrNull()?.let { (bestSig, _) ->
+            if (voteWindow.size >= 5) voteWindow.removeFirst()
+            voteWindow.addLast(bestSig.id)
+        }
+
         val candidates = top.map { (sig, score) ->
-            val pct = ((score - 0.38f) / 0.50f * 100f).toInt().coerceIn(50, 99)
+            val pct = ((score - 0.40f) / 0.52f * 100f).toInt().coerceIn(50, 99)
             SignMatchCandidate(
                 id = sig.id,
                 word = sig.word,
@@ -193,51 +243,112 @@ class SignHandMatcher(private val context: Context) {
         )
     }
 
+    private fun emaSmooth(prev: FloatArray?, curr: FloatArray?): FloatArray? {
+        if (curr == null) return null
+        if (prev == null) return curr
+        val out = FloatArray(DESCRIPTOR_DIM)
+        var sumSq = 0f
+        for (i in 0 until DESCRIPTOR_DIM) {
+            val v = prev[i] * 0.40f + curr[i] * 0.60f
+            out[i] = v
+            sumSq += v * v
+        }
+        val norm = sqrt(sumSq).coerceAtLeast(1e-5f)
+        for (i in 0 until DESCRIPTOR_DIM) out[i] /= norm
+        return out
+    }
+
+    private fun sampleFiveAnchors(samples: List<FloatArray>): Array<FloatArray>? {
+        if (samples.isEmpty()) return null
+        val m = samples.size
+        return Array(KEYFRAME_COUNT) { k ->
+            val idx = if (m > 1) (k * (m - 1) / 4.0f).roundToInt().coerceIn(0, m - 1) else 0
+            samples[idx]
+        }
+    }
+
+    private fun computeMotion(anchors: Array<FloatArray>?): Float {
+        if (anchors == null || anchors.size < KEYFRAME_COUNT) return 0f
+        var sum = 0f
+        for (k in 0 until KEYFRAME_COUNT - 1) {
+            var d = 0f
+            val a = anchors[k]
+            val b = anchors[k + 1]
+            for (i in 0 until DESCRIPTOR_DIM) {
+                val diff = b[i] - a[i]
+                d += diff * diff
+            }
+            sum += sqrt(d)
+        }
+        return sum / (KEYFRAME_COUNT - 1)
+    }
+
     private fun scoreSignature(
         sig: SignSignature,
-        first: Pair<FloatArray?, FloatArray?>?,
-        mid: Pair<FloatArray?, FloatArray?>?,
-        last: Pair<FloatArray?, FloatArray?>,
+        leftSeq: Array<FloatArray>?,
+        rightSeq: Array<FloatArray>?,
+        leftMotion: Float,
+        rightMotion: Float,
         twoLiveHands: Boolean
     ): Float {
-        val lScore = scoreSide(sig.leftKeyframes, first?.first, mid?.first, last.first)
-        val rScore = scoreSide(sig.rightKeyframes, first?.second, mid?.second, last.second)
+        val lScore = scoreTrack(sig.leftTrack, leftSeq, leftMotion)
+        val rScore = scoreTrack(sig.rightTrack, rightSeq, rightMotion)
 
         val singleFallback = if (!twoLiveHands) {
-            val liveOnly = last.second ?: last.first
-            val fOnly = first?.second ?: first?.first
-            val mOnly = mid?.second ?: mid?.first
+            val seqOnly = rightSeq ?: leftSeq
+            val motOnly = if (rightSeq != null) rightMotion else leftMotion
             maxOf(
-                scoreSide(sig.rightKeyframes, fOnly, mOnly, liveOnly),
-                scoreSide(sig.leftKeyframes, fOnly, mOnly, liveOnly)
+                scoreTrack(sig.rightTrack, seqOnly, motOnly),
+                scoreTrack(sig.leftTrack, seqOnly, motOnly)
             )
         } else 0f
 
-        return if (twoLiveHands && sig.leftKeyframes != null && sig.rightKeyframes != null) {
-            (lScore + rScore) * 0.5f + 0.04f
+        return if (twoLiveHands && sig.leftTrack != null && sig.rightTrack != null) {
+            (lScore + rScore) * 0.5f + 0.045f
         } else {
             maxOf(lScore, rScore, singleFallback)
         }
     }
 
-    private fun scoreSide(
-        keyframes: Array<FloatArray>?,
-        f0: FloatArray?,
-        f1: FloatArray?,
-        f2: FloatArray?
+    private fun scoreTrack(
+        track: HandTrackSignature?,
+        liveSeq: Array<FloatArray>?,
+        liveMotion: Float
     ): Float {
-        if (keyframes == null || f2 == null) return 0f
+        if (track == null || liveSeq == null) return 0f
+        val kf = track.keyframes
+        val liveLast = liveSeq.last()
+
+        // 1. Best instantaneous pose cosine similarity
         var bestInstant = 0f
-        for (kf in keyframes) {
-            val c = cosine(kf, f2)
+        for (i in 0 until KEYFRAME_COUNT) {
+            val c = cosine(kf[i], liveLast)
             if (c > bestInstant) bestInstant = c
         }
-        val seqScore = if (f0 != null && f1 != null) {
-            (cosine(keyframes[0], f0) + cosine(keyframes[1], f1) + cosine(keyframes[2], f2)) / 3f
-        } else {
-            bestInstant
+
+        // 2. 5x5 Dynamic Time Warping similarity across temporal anchors
+        val dtwSim = dtwCosineSimilarity(kf, liveSeq)
+
+        // 3. Motion magnitude agreement (distinguishes static vs dynamic signs)
+        val motDiff = abs(track.motionMagnitude - liveMotion)
+        val motFactor = (1f - (motDiff * 0.35f)).coerceIn(0.84f, 1.0f)
+
+        return (bestInstant * 0.42f + dtwSim * 0.58f) * motFactor
+    }
+
+    private fun dtwCosineSimilarity(a: Array<FloatArray>, b: Array<FloatArray>): Float {
+        val n = KEYFRAME_COUNT
+        val dp = Array(n + 1) { FloatArray(n + 1) { Float.POSITIVE_INFINITY } }
+        dp[0][0] = 0f
+        for (i in 1..n) {
+            for (j in 1..n) {
+                val cost = 1f - cosine(a[i - 1], b[j - 1])
+                val prevMin = minOf(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1])
+                dp[i][j] = cost + prevMin
+            }
         }
-        return bestInstant * 0.55f + seqScore * 0.45f
+        val avgCost = dp[n][n] / (n * 1.35f)
+        return (1f - avgCost).coerceIn(0f, 1f)
     }
 
     private fun buildDescriptor(pts: List<NormalizedLandmark>): FloatArray? {
@@ -249,14 +360,18 @@ class SignHandMatcher(private val context: Context) {
         val scale = hypot((mx - wx).toDouble(), (my - wy).toDouble()).toFloat()
         if (scale < 1e-4f) return null
 
-        val vec = FloatArray(45)
+        val vec = FloatArray(DESCRIPTOR_DIM)
         var idx = 0
+
+        // 1..20 relative 2D coordinates (40 floats)
         for (i in 1 until 21) {
             val px = pts[i].x()
             val py = -pts[i].y()
             vec[idx++] = (px - wx) / scale
             vec[idx++] = (py - wy) / scale
         }
+
+        // 5 finger extension ratios (5 floats)
         val tips = intArrayOf(4, 8, 12, 16, 20)
         val mcps = intArrayOf(2, 5, 9, 13, 17)
         for (k in 0 until 5) {
@@ -270,11 +385,63 @@ class SignHandMatcher(private val context: Context) {
             vec[idx++] = min(dt / dm, 3.0f) / 3.0f
         }
 
+        // 10 joint flexion / curl cosines (10 floats)
+        val fingers = arrayOf(
+            intArrayOf(1, 2, 3, 4),
+            intArrayOf(5, 6, 7, 8),
+            intArrayOf(9, 10, 11, 12),
+            intArrayOf(13, 14, 15, 16),
+            intArrayOf(17, 18, 19, 20)
+        )
+        for (f in fingers) {
+            val m = f[0]
+            val p = f[1]
+            val t = f[3]
+            vec[idx++] = cosAngle(
+                pts[m].x() - wx, -pts[m].y() - wy,
+                pts[p].x() - pts[m].x(), -pts[p].y() - (-pts[m].y())
+            )
+            vec[idx++] = cosAngle(
+                pts[p].x() - pts[m].x(), -pts[p].y() - (-pts[m].y()),
+                pts[t].x() - pts[p].x(), -pts[t].y() - (-pts[p].y())
+            )
+        }
+
+        // 4 adjacent finger spread cosines (4 floats)
+        val spreadPairs = arrayOf(4 to 8, 8 to 12, 12 to 16, 16 to 20)
+        for ((a, b) in spreadPairs) {
+            vec[idx++] = cosAngle(
+                pts[a].x() - wx, -pts[a].y() - wy,
+                pts[b].x() - wx, -pts[b].y() - wy
+            )
+        }
+
+        // 4 thumb-to-tip distances + 1 palm width compactness (5 floats)
+        val tx = pts[4].x()
+        val ty = -pts[4].y()
+        for (tip in intArrayOf(8, 12, 16, 20)) {
+            val dist = hypot((pts[tip].x() - tx).toDouble(), (-pts[tip].y() - ty).toDouble()).toFloat() / scale
+            vec[idx++] = min(dist / 3.0f, 1.0f)
+        }
+        val palmWidth = hypot(
+            (pts[5].x() - pts[17].x()).toDouble(),
+            (-pts[5].y() - (-pts[17].y())).toDouble()
+        ).toFloat() / scale
+        vec[idx] = min(palmWidth / 2.0f, 1.0f)
+
         var sumSq = 0f
         for (v in vec) sumSq += v * v
         val norm = sqrt(sumSq).coerceAtLeast(1e-5f)
         for (i in vec.indices) vec[i] /= norm
         return vec
+    }
+
+    private fun cosAngle(ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val na = hypot(ax.toDouble(), ay.toDouble()).toFloat()
+        val nb = hypot(bx.toDouble(), by.toDouble()).toFloat()
+        if (na < 1e-5f || nb < 1e-5f) return 0.5f
+        val c = ((ax * bx + ay * by) / (na * nb)).coerceIn(-1f, 1f)
+        return (c + 1f) * 0.5f
     }
 
     private fun cosine(a: FloatArray, b: FloatArray): Float {
@@ -299,5 +466,10 @@ class SignHandMatcher(private val context: Context) {
             list[list.lastIndex] = sig to score
             list.sortByDescending { it.second }
         }
+    }
+
+    companion object {
+        const val DESCRIPTOR_DIM = 64
+        const val KEYFRAME_COUNT = 5
     }
 }

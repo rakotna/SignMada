@@ -815,7 +815,7 @@ private fun ModelStatusBanner(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Modèle prêt en ${modelLoadState.loadDurationMs} ms • 869 signes",
+                        text = "IA prête en ${modelLoadState.loadDurationMs} ms • DTW 64D",
                         style = MaterialTheme.typography.labelMedium,
                         color = TextPrimary,
                         maxLines = 1,
@@ -824,7 +824,7 @@ private fun ModelStatusBanner(
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "CPU",
+                    text = "CPU • 869",
                     style = MaterialTheme.typography.labelSmall,
                     color = StatusDetected
                 )
