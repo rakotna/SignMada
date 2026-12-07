@@ -22,4 +22,13 @@
     <string name="detail_save">Save</string>
     <string name="detail_saved">Saved</string>
     <string name="detail_share">Share</string>
+    <string name="nav_camera">Camera</string>
+    <string name="camera_title">Sign to Text</string>
+    <string name="camera_subtitle">Live Malagasy hand sign recognition</string>
+    <string name="camera_permission_title">Camera Access Needed</string>
+    <string name="camera_permission_body">Allow camera access so SignMada can track your hand landmarks offline and translate signs into Malagasy text.</string>
+    <string name="camera_permission_grant">Enable Camera</string>
+    <string name="camera_speak">Speak</string>
+    <string name="camera_clear">Clear</string>
+    <string name="camera_model_retry">Réessayer</string>
 </resources>

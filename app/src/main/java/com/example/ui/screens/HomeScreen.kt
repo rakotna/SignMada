@@ -27,7 +27,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Schedule
@@ -94,6 +96,7 @@ fun HomeScreen(
     onCategorySelected: (String) -> Unit,
     onToggleVideoOnly: () -> Unit,
     onViewAllClick: () -> Unit,
+    onOpenCamera: () -> Unit,
     onSignClick: (SignEntry) -> Unit,
     onToggleSave: (String) -> Unit
 ) {
@@ -242,6 +245,67 @@ fun HomeScreen(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "Search signs",
                         tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
+        // 2b. Camera Sign-to-Text Quick Launch Card
+        item {
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_camera_launch_card"),
+                shape = RoundedCornerShape(22.dp),
+                onClick = onOpenCamera
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    AccentCyan.copy(alpha = 0.16f),
+                                    AccentViolet.copy(alpha = 0.18f),
+                                    AccentCoral.copy(alpha = 0.14f)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(SignMadaGradient),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CameraAlt,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Camera • Sign to Text",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Recognize hand signs live & speak aloud",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = "Open camera recognition",
+                        tint = AccentCyan,
                         modifier = Modifier.size(20.dp)
                     )
                 }

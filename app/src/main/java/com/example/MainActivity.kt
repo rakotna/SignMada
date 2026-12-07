@@ -38,6 +38,7 @@ import com.example.ui.SignViewModel
 import com.example.ui.components.FloatingBottomBar
 import com.example.ui.components.MainTab
 import com.example.ui.components.SignMadaBackground
+import com.example.ui.screens.CameraSignToTextScreen
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExploreScreen
 import com.example.ui.screens.HomeScreen
@@ -75,6 +76,7 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val featuredSequence by viewModel.featuredSequence.collectAsStateWithLifecycle()
+    val modelLoadState by viewModel.modelLoadState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     var currentTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
 
@@ -128,6 +130,7 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
                         onCategorySelected = viewModel::onCategorySelected,
                         onToggleVideoOnly = viewModel::onToggleVideoFilter,
                         onViewAllClick = { currentTab = MainTab.EXPLORE },
+                        onOpenCamera = { currentTab = MainTab.CAMERA },
                         onSignClick = { entry ->
                             viewModel.openSign(entry.id)
                             navController.navigate("detail/${entry.id}")
@@ -147,6 +150,21 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
                         onToggleSave = viewModel::toggleSaved,
                         onAddToSequence = { entry ->
                             viewModel.appendWordToSequence(entry)
+                            currentTab = MainTab.SEQUENCE
+                        }
+                    )
+
+                    MainTab.CAMERA -> CameraSignToTextScreen(
+                        modelLoadState = modelLoadState,
+                        handMatcher = viewModel.handMatcher,
+                        handAnalyzer = viewModel.handAnalyzer,
+                        onRetryModelLoad = viewModel::preloadHandModel,
+                        onOpenSignDetail = { signId ->
+                            viewModel.openSign(signId)
+                            navController.navigate("detail/$signId")
+                        },
+                        onSendToSequence = { phrase ->
+                            viewModel.onSequenceInputChange(phrase)
                             currentTab = MainTab.SEQUENCE
                         }
                     )

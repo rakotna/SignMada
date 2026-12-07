@@ -5,9 +5,14 @@
 .DS_Store
 /build/
 /app/build/
+/.build-outputs/
+/apk/
+.kotlin/
+/.aistudio/
 /captures/
 .externalNativeBuild/
 .cxx/
+*.apk
+*.aab
 *.log
 .env*
-.aistudio/

@@ -1,11 +1,16 @@
 package com.example.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.camera.CameraHandAnalyzer
+import com.example.camera.SignHandMatcher
 import com.example.data.SignRepository
 import com.example.model.SignEntry
 import com.example.model.SignSequence
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,9 +44,17 @@ sealed interface DetailLoadState {
     data class Error(val message: String) : DetailLoadState
 }
 
+sealed interface ModelLoadState {
+    data class Loading(val stage: String, val progress: Float) : ModelLoadState
+    data class Ready(val loadDurationMs: Long) : ModelLoadState
+    data class Error(val message: String) : ModelLoadState
+}
+
 class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = SignRepository(application.applicationContext)
+    val handMatcher = SignHandMatcher(application.applicationContext)
+    val handAnalyzer = CameraHandAnalyzer(application.applicationContext, handMatcher)
 
     private val _uiState = MutableStateFlow(SignUiState())
     val uiState: StateFlow<SignUiState> = _uiState.asStateFlow()
@@ -52,8 +65,41 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private val _featuredSequence = MutableStateFlow<SignSequence?>(null)
     val featuredSequence: StateFlow<SignSequence?> = _featuredSequence.asStateFlow()
 
+    private val _modelLoadState = MutableStateFlow<ModelLoadState>(
+        ModelLoadState.Loading("Préparation des signatures…", 0.15f)
+    )
+    val modelLoadState: StateFlow<ModelLoadState> = _modelLoadState.asStateFlow()
+
+    private var preloadJob: Job? = null
+
     init {
         loadAll()
+        preloadHandModel()
+    }
+
+    fun preloadHandModel() {
+        if (_modelLoadState.value is ModelLoadState.Ready) return
+        if (preloadJob?.isActive == true) return
+        preloadJob = viewModelScope.launch(Dispatchers.IO) {
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                _modelLoadState.value = ModelLoadState.Loading("Chargement des 869 signatures…", 0.30f)
+                handMatcher.ensureLoaded()
+                _modelLoadState.value = ModelLoadState.Loading("Initialisation MediaPipe CPU…", 0.70f)
+                handAnalyzer.initialize()
+                val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                _modelLoadState.value = ModelLoadState.Ready(elapsed)
+            } catch (e: Exception) {
+                _modelLoadState.value = ModelLoadState.Error(
+                    e.message ?: "Impossible de charger le modèle MediaPipe"
+                )
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        handAnalyzer.release()
     }
 
     private fun loadAll() {

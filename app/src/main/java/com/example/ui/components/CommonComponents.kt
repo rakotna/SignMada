@@ -22,11 +22,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PlayCircle
@@ -75,8 +77,9 @@ enum class MainTab(
 ) {
     HOME("home", "Home", Icons.Rounded.Home, Icons.Outlined.Home),
     EXPLORE("explore", "Explore", Icons.Rounded.Explore, Icons.Outlined.Explore),
+    CAMERA("camera", "Camera", Icons.Rounded.CameraAlt, Icons.Outlined.CameraAlt),
     SAVED("saved", "Saved", Icons.Rounded.Bookmark, Icons.Outlined.BookmarkBorder),
-    SEQUENCE("sequence", "Sequence", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle)
+    SEQUENCE("sequence", "Phrase", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle)
 }
 
 @Composable
@@ -319,7 +322,7 @@ fun FloatingBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -332,7 +335,7 @@ fun FloatingBottomBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -345,7 +348,7 @@ fun FloatingBottomBar(
                                 .clip(CircleShape)
                                 .background(SignMadaGradient)
                                 .clickable { onSelectTab(tab) }
-                                .padding(horizontal = 18.dp)
+                                .padding(horizontal = 14.dp)
                                 .testTag("nav_tab_${tab.route}"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
@@ -356,7 +359,7 @@ fun FloatingBottomBar(
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 text = tab.label,
                                 style = MaterialTheme.typography.labelLarge,
