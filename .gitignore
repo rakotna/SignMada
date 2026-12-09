@@ -15,4 +15,6 @@
 *.apk
 *.aab
 *.log
-.env*
+.env
+.env.local
+!.env.example

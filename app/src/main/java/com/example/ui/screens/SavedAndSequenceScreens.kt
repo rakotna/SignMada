@@ -96,6 +96,8 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.voice.VoiceEngineState
+import com.example.voice.VoiceRecognitionMode
+import com.example.voice.WhisperHuggingFaceClient
 
 @Composable
 fun SavedScreen(
@@ -205,6 +207,8 @@ fun SequenceScreen(
     onGeneratePhrases: () -> Unit,
     onUseGeneratedPhrase: (GeneratedMalagasyPhrase) -> Unit,
     onToggleVoiceMic: () -> Unit,
+    onDownloadWhisperModel: () -> Unit,
+    onSelectVoiceMode: (VoiceRecognitionMode) -> Unit,
     onSelectVoiceLanguage: (String) -> Unit,
     onSpeakText: (String) -> Unit,
     onOpenSign: (SignEntry) -> Unit
@@ -298,7 +302,7 @@ fun SequenceScreen(
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = "Offline",
+                    text = if (uiState.isOnnxReady) "ONNX int8 • Règles" else "Règles + Offline",
                     style = MaterialTheme.typography.labelSmall,
                     color = StatusDetected
                 )
@@ -339,8 +343,11 @@ fun SequenceScreen(
                         }
                     )
                     if (uiState.sequenceInput.isNotEmpty()) {
+                        val speakTarget = uiState.glossTranslation?.finalSentence
+                            ?: uiState.lastSpokenMalagasy
+                            ?: uiState.sequenceInput
                         IconButton(
-                            onClick = { onSpeakText(uiState.sequenceInput) },
+                            onClick = { onSpeakText(speakTarget) },
                             enabled = voiceState.ttsReady,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -365,27 +372,40 @@ fun SequenceScreen(
                     }
                 }
 
-                // Voice Model Controls Row
+                // Voice Model Controls Row (Whisper ONNX int8 local + Android Offline fallback)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val micActive = voiceState.isListening
+                    val micBusy = voiceState.isTranscribing || voiceState.isDownloadingModel
                     Row(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(CircleShape)
                             .background(
-                                if (voiceState.isListening) AccentCoral.copy(alpha = 0.25f)
-                                else AccentCyan.copy(alpha = 0.16f)
+                                when {
+                                    micActive -> AccentCoral.copy(alpha = 0.25f)
+                                    micBusy -> AccentViolet.copy(alpha = 0.25f)
+                                    else -> AccentCyan.copy(alpha = 0.16f)
+                                }
                             )
                             .border(
                                 1.dp,
-                                if (voiceState.isListening) AccentCoral else AccentCyan.copy(alpha = 0.6f),
+                                when {
+                                    micActive -> AccentCoral
+                                    micBusy -> AccentViolet
+                                    else -> AccentCyan.copy(alpha = 0.6f)
+                                },
                                 CircleShape
                             )
-                            .clickable {
-                                if (hasAudioPermission) {
+                            .clickable(enabled = !micBusy) {
+                                if (voiceState.recognitionMode == VoiceRecognitionMode.WHISPER_HF &&
+                                    !voiceState.isWhisperModelDownloaded
+                                ) {
+                                    onDownloadWhisperModel()
+                                } else if (hasAudioPermission) {
                                     onToggleVoiceMic()
                                 } else {
                                     audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -396,36 +416,47 @@ fun SequenceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = if (voiceState.isListening) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
-                            contentDescription = "Dictée vocale hors-ligne",
-                            tint = if (voiceState.isListening) AccentCoral else AccentCyan,
+                            imageVector = if (micActive) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
+                            contentDescription = "Dictée vocale",
+                            tint = if (micActive) AccentCoral else AccentCyan,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(7.dp))
                         Text(
-                            text = if (voiceState.isListening) "Écoute…" else "Parler (Offline)",
+                            text = when {
+                                voiceState.isDownloadingModel ->
+                                    "Téléch. ${(voiceState.downloadProgress * 100).toInt()}%"
+                                voiceState.isTranscribing -> "Whisper…"
+                                micActive && voiceState.recognitionMode == VoiceRecognitionMode.WHISPER_HF ->
+                                    "Stop (${voiceState.recordingSeconds}s)"
+                                micActive -> "Écoute…"
+                                voiceState.recognitionMode == VoiceRecognitionMode.WHISPER_HF &&
+                                    !voiceState.isWhisperModelDownloaded -> "Télécharger Whisper"
+                                voiceState.recognitionMode == VoiceRecognitionMode.WHISPER_HF -> "Whisper ONNX"
+                                else -> "Parler (Android)"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = TextPrimary
                         )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("mg-MG" to "MG", "fr-FR" to "FR").forEach { (tag, code) ->
-                            val active = voiceState.selectedLanguageTag == tag
+                        VoiceRecognitionMode.entries.forEach { mode ->
+                            val active = voiceState.recognitionMode == mode
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(CircleShape)
                                     .background(if (active) AccentViolet.copy(alpha = 0.35f) else SurfaceCardElevated)
-                                    .border(1.dp, if (active) AccentViolet else BorderGlass, CircleShape)
-                                    .clickable { onSelectVoiceLanguage(tag) }
+                                    .border(1.dp, if (active) AccentCyan else BorderGlass, CircleShape)
+                                    .clickable { onSelectVoiceMode(mode) }
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
-                                    .testTag("voice_lang_$code"),
+                                    .testTag("voice_mode_${mode.name.lowercase()}"),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = code,
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = if (active) TextPrimary else TextSecondary
                                 )
                             }
@@ -433,9 +464,99 @@ fun SequenceScreen(
                     }
                 }
 
-                AnimatedVisibility(visible = voiceState.isListening || voiceState.statusMessage != null) {
+                if (voiceState.recognitionMode == VoiceRecognitionMode.WHISPER_HF) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = WhisperHuggingFaceClient.MODEL_ID,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                voiceState.isWhisperModelDownloaded ->
+                                    "ONNX prêt (${voiceState.downloadedSizeMb} Mo)"
+                                voiceState.isHfTokenConfigured -> "Téléchargement requis"
+                                else -> "HF_TOKEN requis"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                voiceState.isWhisperModelDownloaded -> StatusDetected
+                                voiceState.isHfTokenConfigured -> AccentCyan
+                                else -> AccentGold
+                            }
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Langue dictée hors-ligne :",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("mg-MG" to "MG", "fr-FR" to "FR").forEach { (tag, code) ->
+                                val active = voiceState.selectedLanguageTag == tag
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clip(CircleShape)
+                                        .background(if (active) AccentViolet.copy(alpha = 0.35f) else SurfaceCardElevated)
+                                        .border(1.dp, if (active) AccentViolet else BorderGlass, CircleShape)
+                                        .clickable { onSelectVoiceLanguage(tag) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        .testTag("voice_lang_$code"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = code,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (active) TextPrimary else TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = voiceState.isListening ||
+                        voiceState.isTranscribing ||
+                        voiceState.isDownloadingModel ||
+                        voiceState.statusMessage != null
+                ) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (voiceState.isListening) {
+                        if (voiceState.isDownloadingModel) {
+                            LinearProgressIndicator(
+                                progress = { voiceState.downloadProgress.coerceIn(0.02f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape),
+                                color = AccentCyan,
+                                trackColor = SurfaceCardElevated
+                            )
+                        } else if (voiceState.isTranscribing) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(CircleShape),
+                                color = AccentCyan,
+                                trackColor = SurfaceCardElevated
+                            )
+                        } else if (voiceState.isListening) {
                             val animatedRms by animateFloatAsState(
                                 targetValue = voiceState.rmsLevel.coerceIn(0.05f, 1f),
                                 label = "voice_rms"
@@ -455,10 +576,144 @@ fun SequenceScreen(
                             else -> voiceState.statusMessage.orEmpty()
                         }
                         if (displayMsg.isNotBlank()) {
+                            val msgColor = when {
+                                voiceState.isStatusError -> AccentCoral
+                                voiceState.isListening || voiceState.isTranscribing || voiceState.isDownloadingModel -> AccentCyan
+                                voiceState.lastRawTranscript.isNotBlank() || voiceState.isWhisperModelDownloaded -> StatusDetected
+                                else -> TextSecondary
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(msgColor.copy(alpha = 0.12f))
+                                    .border(1.dp, msgColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = displayMsg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = msgColor
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Generated Proper Malagasy Sentence (53 Grammatical Rules + ONNX int8)
+        uiState.glossTranslation?.let { translation ->
+            if (translation.normalizedGlosses.isNotEmpty() || translation.unknownTokens.isNotEmpty()) {
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("generated_sentence_card"),
+                    shape = RoundedCornerShape(22.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = displayMsg,
+                                text = "Phrase Malagasy générée",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (translation.finalSentence != null) StatusDetected.copy(alpha = 0.16f)
+                                        else AccentCoral.copy(alpha = 0.16f)
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (translation.finalSentence != null) StatusDetected.copy(alpha = 0.45f)
+                                        else AccentCoral.copy(alpha = 0.45f),
+                                        CircleShape
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = translation.sourceLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (translation.finalSentence != null) StatusDetected else AccentCoral
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = translation.finalSentence
+                                    ?: "Combinaison non couverte (vérifiez les glosses ci-dessous)",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = if (translation.finalSentence != null) AccentCyan else AccentCoral,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (translation.finalSentence != null) {
+                                IconButton(
+                                    onClick = { onSpeakText(translation.finalSentence) },
+                                    enabled = voiceState.ttsReady,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("generated_sentence_tts_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                        contentDescription = "Lire la phrase générée",
+                                        tint = if (voiceState.ttsReady) AccentCyan else TextMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!uiState.lastSpokenMalagasy.isNullOrBlank()) {
+                            Text(
+                                text = "Voix captée : \"${uiState.lastSpokenMalagasy}\"",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (voiceState.isListening) AccentCyan else TextSecondary
+                                color = AccentCyan.copy(alpha = 0.85f)
+                            )
+                        }
+                        if (!translation.neuralSentence.isNullOrBlank() &&
+                            translation.neuralSentence != translation.finalSentence
+                        ) {
+                            Text(
+                                text = "ONNX int8 : ${translation.neuralSentence}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        if (translation.corrections.isNotEmpty()) {
+                            Text(
+                                text = "Corrections : ${translation.corrections.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentGold
+                            )
+                        }
+                        if (translation.unknownTokens.isNotEmpty()) {
+                            Text(
+                                text = "Mots inconnus : ${translation.unknownTokens.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentCoral
+                            )
+                        }
+                        if (translation.knownOnlyTokens.isNotEmpty()) {
+                            Text(
+                                text = "Signes hors grammaire : ${translation.knownOnlyTokens.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
                             )
                         }
                     }
@@ -466,11 +721,11 @@ fun SequenceScreen(
             }
         }
 
-        // Next-word N-gram suggestions (Offline autocomplete)
+        // Grammar-aware Lexicon Suggestions (replaces old N-gram)
         if (uiState.nextWordSuggestions.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "Prédiction N-gram Malagasy",
+                    text = "Suggestions grammaticales (Lexique)",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextSecondary
                 )
@@ -478,13 +733,13 @@ fun SequenceScreen(
                     items(uiState.nextWordSuggestions) { word ->
                         Box(
                             modifier = Modifier
-                                .defaultMinSize(minHeight = 40.dp)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(CircleShape)
                                 .background(SurfaceCardElevated)
                                 .border(1.dp, BorderGlass, CircleShape)
                                 .clickable { onAppendSuggestedWord(word) }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                                .testTag("ngram_word_$word"),
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("lexicon_word_$word"),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -632,7 +887,11 @@ fun SequenceScreen(
                                 color = TextPrimary
                             )
                             Text(
-                                text = "100% hors-ligne • Modèle N-gram + grammaire",
+                                text = if (uiState.isOnnxReady) {
+                                    "53 règles + ONNX int8 (${uiState.onnxLoadMs ?: 0} ms) + toutes_les_phrases.tsv"
+                                } else {
+                                    "53 règles grammaticales + toutes_les_phrases.tsv (offline)"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )
@@ -657,7 +916,7 @@ fun SequenceScreen(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "Générer",
+                            text = if (uiState.isGeneratingPhrases) "…" else "Générer",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = Color.White
                         )
@@ -670,7 +929,7 @@ fun SequenceScreen(
                         val selected = topic == uiState.selectedGeneratorTopic
                         Box(
                             modifier = Modifier
-                                .defaultMinSize(minHeight = 40.dp)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (selected) AccentViolet.copy(alpha = 0.35f)
@@ -682,7 +941,7 @@ fun SequenceScreen(
                                     CircleShape
                                 )
                                 .clickable { onTopicSelected(topic) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
                                 .testTag("generator_topic_${topic.name.lowercase()}"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -724,7 +983,7 @@ fun SequenceScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = phrase.frenchGloss,
+                                text = "Glosses : ${phrase.glosses} • ${phrase.sourceLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary,
                                 maxLines = 2,

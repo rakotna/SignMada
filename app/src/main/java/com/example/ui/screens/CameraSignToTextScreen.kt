@@ -10,7 +10,6 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.speech.tts.TextToSpeech
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -116,7 +115,6 @@ import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
 
@@ -134,8 +132,11 @@ fun CameraSignToTextScreen(
     modelLoadState: ModelLoadState,
     handMatcher: SignHandMatcher,
     handAnalyzer: CameraHandAnalyzer,
+    ttsReady: Boolean,
     onRetryModelLoad: () -> Unit,
     onOpenSignDetail: (String) -> Unit,
+    onTranslateSigns: (String) -> String?,
+    onSpeakText: (String) -> Unit,
     onSendToSequence: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -197,25 +198,6 @@ fun CameraSignToTextScreen(
                     recognitionFrame = frame
                 }
             }
-        }
-    }
-
-    // TextToSpeech for deaf/hard-of-hearing user communication
-    var ttsReady by remember { mutableStateOf(false) }
-    val tts = remember {
-        var instance: TextToSpeech? = null
-        instance = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                instance?.language = Locale.FRENCH
-                ttsReady = true
-            }
-        }
-        instance
-    }
-    DisposableEffect(Unit) {
-        onDispose {
-            tts.stop()
-            tts.shutdown()
         }
     }
 
@@ -599,17 +581,32 @@ fun CameraSignToTextScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     val sentence = transcriptWords.joinToString(" ")
+                    val translatedPhrase = remember(sentence) {
+                        if (sentence.isBlank()) null else onTranslateSigns(sentence)
+                    }
+                    val spokenOutput = translatedPhrase ?: sentence
                     Text(
-                        text = if (sentence.isEmpty()) {
-                            "Recognized Malagasy text will appear here as you sign…"
-                        } else {
-                            sentence.replaceFirstChar { it.uppercaseChar() }
+                        text = when {
+                            sentence.isEmpty() -> "Recognized Malagasy text will appear here as you sign…"
+                            translatedPhrase != null -> translatedPhrase
+                            else -> sentence.replaceFirstChar { it.uppercaseChar() }
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = if (sentence.isEmpty()) TextMuted else TextPrimary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (sentence.isNotEmpty() && translatedPhrase != null &&
+                        !translatedPhrase.equals(sentence, ignoreCase = true)
+                    ) {
+                        Text(
+                            text = "Signes : $sentence",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -622,9 +619,7 @@ fun CameraSignToTextScreen(
                                 label = stringResource(R.string.camera_speak),
                                 accent = AccentCyan,
                                 enabled = sentence.isNotEmpty() && ttsReady,
-                                onClick = {
-                                    tts.speak(sentence, TextToSpeech.QUEUE_FLUSH, null, "signmada_tts")
-                                },
+                                onClick = { onSpeakText(spokenOutput) },
                                 testTag = "camera_speak_button"
                             )
                             ActionChipButton(
@@ -642,7 +637,7 @@ fun CameraSignToTextScreen(
                                 onClick = {
                                     if (sentence.isNotEmpty()) {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("SignMada", sentence))
+                                        cm.setPrimaryClip(ClipData.newPlainText("SignMada", spokenOutput))
                                     }
                                 },
                                 enabled = sentence.isNotEmpty(),

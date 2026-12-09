@@ -10,10 +10,12 @@ import com.example.data.SignRepository
 import com.example.model.SignEntry
 import com.example.model.SignSequence
 import com.example.nlp.GeneratedMalagasyPhrase
+import com.example.nlp.GlossTranslationResult
 import com.example.nlp.MalagasyTextGenerator
 import com.example.nlp.MalagasyTopic
 import com.example.voice.OfflineVoiceEngine
 import com.example.voice.VoiceEngineState
+import com.example.voice.VoiceRecognitionMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.text.Normalizer
 
 data class SignUiState(
     val isLoading: Boolean = true,
@@ -37,8 +40,13 @@ data class SignUiState(
     val recentSigns: List<SignEntry> = emptyList(),
     val onboardingDone: Boolean? = null,
     val sequenceQueue: List<SignEntry> = emptyList(),
-    val sequenceInput: String = "manahoana salama misaotra",
+    val sequenceInput: String = "manahoana ianao",
+    val lastSpokenMalagasy: String? = null,
     val unmatchedTokens: List<String> = emptyList(),
+    val glossTranslation: GlossTranslationResult? = null,
+    val isOnnxReady: Boolean = false,
+    val onnxLoadMs: Long? = null,
+    val isGeneratingPhrases: Boolean = false,
     val selectedGeneratorTopic: MalagasyTopic = MalagasyTopic.AUTO,
     val generatedPhrases: List<GeneratedMalagasyPhrase> = emptyList(),
     val nextWordSuggestions: List<String> = emptyList()
@@ -63,7 +71,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SignRepository(application.applicationContext)
     val handMatcher = SignHandMatcher(application.applicationContext)
     val handAnalyzer = CameraHandAnalyzer(application.applicationContext, handMatcher)
-    private val textGenerator = MalagasyTextGenerator()
+    private val textGenerator = MalagasyTextGenerator(application.applicationContext)
     private val voiceEngine = OfflineVoiceEngine(application.applicationContext) { spoken ->
         onSpokenTranscriptReceived(spoken)
     }
@@ -84,10 +92,25 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     val modelLoadState: StateFlow<ModelLoadState> = _modelLoadState.asStateFlow()
 
     private var preloadJob: Job? = null
+    private var translationJob: Job? = null
+    private var phraseGenJob: Job? = null
 
     init {
         loadAll()
         preloadHandModel()
+        preloadTextGeneratorModel()
+    }
+
+    private fun preloadTextGeneratorModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { textGenerator.ensureLoaded() }
+                .onSuccess { ms ->
+                    _uiState.update {
+                        it.copy(isOnnxReady = textGenerator.isOnnxReady(), onnxLoadMs = ms)
+                    }
+                    scheduleTranslation(_uiState.value.sequenceInput)
+                }
+        }
     }
 
     fun preloadHandModel() {
@@ -114,6 +137,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         handAnalyzer.release()
         voiceEngine.release()
+        textGenerator.release()
     }
 
     private fun loadAll() {
@@ -147,9 +171,12 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 textGenerator.indexCorpus(catalog)
+                val initialInput = _uiState.value.sequenceInput
+                val initialTranslation = textGenerator.translateGlosses(initialInput)
+                val initialSuggestions = textGenerator.suggestNextWords(initialInput)
                 val initialGenerated = textGenerator.generatePhrases(
                     topic = _uiState.value.selectedGeneratorTopic,
-                    seedInput = _uiState.value.sequenceInput
+                    seedInput = initialInput
                 )
 
                 _uiState.update { state ->
@@ -158,8 +185,9 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                         allSigns = catalog,
                         categories = categories,
                         featuredSign = featured,
+                        glossTranslation = initialTranslation,
                         generatedPhrases = initialGenerated,
-                        nextWordSuggestions = textGenerator.predictNextWords(state.sequenceInput)
+                        nextWordSuggestions = initialSuggestions
                     )
                     applyFiltersAndSequence(next)
                 }
@@ -249,10 +277,12 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             applySequenceParsing(
                 state.copy(
                     sequenceInput = input,
-                    nextWordSuggestions = textGenerator.predictNextWords(input)
+                    lastSpokenMalagasy = null,
+                    nextWordSuggestions = textGenerator.suggestNextWords(input)
                 )
             )
         }
+        scheduleTranslation(input, spokenTranscript = null)
     }
 
     fun appendWordToSequence(entry: SignEntry) {
@@ -260,16 +290,20 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun appendWordText(word: String) {
+        var latestInput = ""
         _uiState.update { state ->
             val trimmed = state.sequenceInput.trim()
             val updated = if (trimmed.isEmpty()) word else "$trimmed $word"
+            latestInput = updated
             applySequenceParsing(
                 state.copy(
                     sequenceInput = updated,
-                    nextWordSuggestions = textGenerator.predictNextWords(updated)
+                    lastSpokenMalagasy = null,
+                    nextWordSuggestions = textGenerator.suggestNextWords(updated)
                 )
             )
         }
+        scheduleTranslation(latestInput, spokenTranscript = null)
     }
 
     fun clearSequence() {
@@ -277,56 +311,114 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             applySequenceParsing(
                 state.copy(
                     sequenceInput = "",
-                    nextWordSuggestions = textGenerator.predictNextWords("")
+                    lastSpokenMalagasy = null,
+                    glossTranslation = null,
+                    nextWordSuggestions = textGenerator.suggestNextWords("")
                 )
             )
         }
+        scheduleTranslation("", spokenTranscript = null)
     }
 
     fun onGeneratorTopicSelected(topic: MalagasyTopic) {
-        _uiState.update { state ->
-            state.copy(
-                selectedGeneratorTopic = topic,
-                generatedPhrases = textGenerator.generatePhrases(topic, state.sequenceInput)
-            )
-        }
+        _uiState.update { it.copy(selectedGeneratorTopic = topic) }
+        generateMalagasyPhrases()
     }
 
     fun generateMalagasyPhrases() {
-        _uiState.update { state ->
-            state.copy(
-                generatedPhrases = textGenerator.generatePhrases(
-                    topic = state.selectedGeneratorTopic,
-                    seedInput = state.sequenceInput
+        phraseGenJob?.cancel()
+        val topic = _uiState.value.selectedGeneratorTopic
+        val seed = _uiState.value.sequenceInput
+        phraseGenJob = viewModelScope.launch {
+            _uiState.update { it.copy(isGeneratingPhrases = true) }
+            val phrases = runCatching {
+                textGenerator.generatePhrases(topic = topic, seedInput = seed)
+            }.getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    generatedPhrases = phrases,
+                    isGeneratingPhrases = false
                 )
-            )
+            }
         }
     }
 
     fun useGeneratedPhrase(phrase: GeneratedMalagasyPhrase) {
-        onSequenceInputChange(phrase.malagasyText)
+        val rawGlosses = phrase.glosses.ifBlank { phrase.malagasyText }
+        val avatarInput = textGenerator.toAvatarSignInput(rawGlosses, spokenMode = false)
+            .ifBlank { rawGlosses }
+        _uiState.update { state ->
+            applySequenceParsing(
+                state.copy(
+                    sequenceInput = avatarInput,
+                    lastSpokenMalagasy = phrase.malagasyText,
+                    nextWordSuggestions = textGenerator.suggestNextWords(avatarInput)
+                )
+            )
+        }
+        scheduleTranslation(avatarInput, spokenTranscript = phrase.malagasyText)
     }
 
     fun onSpokenTranscriptReceived(rawSpoken: String) {
-        val normalized = textGenerator.normalizeSpokenToCorpus(rawSpoken)
-        if (normalized.isNotBlank()) {
-            _uiState.update { state ->
-                applySequenceParsing(
-                    state.copy(
-                        sequenceInput = normalized,
-                        nextWordSuggestions = textGenerator.predictNextWords(normalized),
-                        generatedPhrases = textGenerator.generatePhrases(
-                            topic = state.selectedGeneratorTopic,
-                            seedInput = normalized
-                        )
-                    )
+        val cleanedRaw = rawSpoken.trim()
+        if (cleanedRaw.isBlank()) return
+        val avatarInput = textGenerator.toAvatarSignInput(cleanedRaw, spokenMode = true)
+            .ifBlank { cleanedRaw.lowercase() }
+        _uiState.update { state ->
+            applySequenceParsing(
+                state.copy(
+                    sequenceInput = avatarInput,
+                    lastSpokenMalagasy = cleanedRaw,
+                    nextWordSuggestions = textGenerator.suggestNextWords(avatarInput)
                 )
+            )
+        }
+        scheduleTranslation(avatarInput, spokenTranscript = cleanedRaw, spokenMode = true)
+        generateMalagasyPhrases()
+    }
+
+    fun translateSignedSequence(rawSigns: String): String? {
+        if (rawSigns.isBlank()) return null
+        return runCatching { textGenerator.translateGlosses(rawSigns).finalSentence }.getOrNull()
+    }
+
+    private fun scheduleTranslation(
+        input: String,
+        spokenTranscript: String? = _uiState.value.lastSpokenMalagasy,
+        spokenMode: Boolean = !spokenTranscript.isNullOrBlank()
+    ) {
+        translationJob?.cancel()
+        translationJob = viewModelScope.launch(Dispatchers.Default) {
+            val result = runCatching {
+                textGenerator.translateGlosses(
+                    rawInput = input,
+                    spokenTranscript = spokenTranscript,
+                    spokenMode = spokenMode
+                )
+            }.getOrNull()
+            _uiState.update { state ->
+                if (state.sequenceInput == input) {
+                    state.copy(
+                        glossTranslation = result,
+                        isOnnxReady = textGenerator.isOnnxReady()
+                    )
+                } else {
+                    state
+                }
             }
         }
     }
 
     fun toggleVoiceListening() {
         voiceEngine.startListening()
+    }
+
+    fun downloadWhisperModel() {
+        voiceEngine.downloadWhisperModel()
+    }
+
+    fun setVoiceRecognitionMode(mode: VoiceRecognitionMode) {
+        voiceEngine.setRecognitionMode(mode)
     }
 
     fun setVoiceLanguage(tag: String) {
@@ -356,8 +448,44 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun applySequenceParsing(state: SignUiState): SignUiState {
         if (state.allSigns.isEmpty()) return state
-        val byWord = state.allSigns.associateBy { it.word.lowercase() }
-        val byId = state.allSigns.associateBy { it.id.lowercase() }
+
+        fun normKey(raw: String): String {
+            val nfd = Normalizer.normalize(raw.lowercase().trim(), Normalizer.Form.NFD)
+            return nfd.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        }
+
+        val byWord = HashMap<String, SignEntry>(state.allSigns.size * 2)
+        val byId = HashMap<String, SignEntry>(state.allSigns.size * 2)
+        for (entry in state.allSigns) {
+            byWord[normKey(entry.word)] = entry
+            byId[normKey(entry.id)] = entry
+        }
+
+        val fallbackSignToken = mapOf(
+            "iray" to "isa",
+            "1" to "isa",
+            "roa" to "2",
+            "telo" to "3",
+            "efatra" to "4",
+            "dimy" to "5",
+            "enina" to "6",
+            "fito" to "7",
+            "valo" to "8",
+            "sivy" to "9",
+            "folo" to "10",
+            "izahay" to "izaho",
+            "isika" to "izaho",
+            "ianareo" to "ianao"
+        )
+
+        fun lookupPhrase(rawPhrase: String): SignEntry? {
+            val key = normKey(rawPhrase)
+            return byWord[key]
+                ?: byId[key.replace(' ', '_')]
+                ?: byWord[key.replace('-', ' ')]
+                ?: byId[key.replace('-', '_')]
+        }
+
         val tokens = state.sequenceInput
             .trim()
             .split(Regex("\\s+"))
@@ -367,15 +495,29 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         val unmatched = mutableListOf<String>()
         var i = 0
         while (i < tokens.size) {
-            val twoWord = if (i + 1 < tokens.size) "${tokens[i]} ${tokens[i + 1]}".lowercase() else null
-            val twoMatch = twoWord?.let { byWord[it] ?: byId[it.replace(" ", "_")] }
+            val threeWord = if (i + 2 < tokens.size) {
+                "${tokens[i]} ${tokens[i + 1]} ${tokens[i + 2]}".trim(',', '.', '!', '?', ':', ';')
+            } else null
+            val threeMatch = threeWord?.let(::lookupPhrase)
+            if (threeMatch != null) {
+                matched.add(threeMatch)
+                i += 3
+                continue
+            }
+
+            val twoWord = if (i + 1 < tokens.size) {
+                "${tokens[i]} ${tokens[i + 1]}".trim(',', '.', '!', '?', ':', ';')
+            } else null
+            val twoMatch = twoWord?.let(::lookupPhrase)
             if (twoMatch != null) {
                 matched.add(twoMatch)
                 i += 2
                 continue
             }
-            val clean = tokens[i].lowercase().trim(',', '.', '!', '?')
-            val single = byWord[clean] ?: byId[clean]
+
+            val clean = normKey(tokens[i]).trim(',', '.', '!', '?', ':', ';', '"', '(', ')')
+            val mapped = fallbackSignToken[clean] ?: clean
+            val single = lookupPhrase(mapped) ?: lookupPhrase(clean)
             if (single != null) {
                 matched.add(single)
             } else if (clean.isNotEmpty()) {

@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.secrets)
 }
 
 android {
@@ -48,10 +49,16 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    secrets {
+        propertiesFileName = ".env"
+        defaultPropertiesFileName = ".env.example"
     }
 
     androidResources {
-        noCompress += listOf("mp4", "sgn", "task", "bin")
+        noCompress += listOf("mp4", "sgn", "task", "bin", "onnx", "zip")
     }
 }
 
@@ -74,5 +81,6 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
     implementation(libs.mediapipe.tasks.vision)
+    implementation(libs.onnxruntime.android)
     debugImplementation(libs.androidx.ui.tooling)
 }

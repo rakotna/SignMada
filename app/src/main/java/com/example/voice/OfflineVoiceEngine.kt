@@ -8,14 +8,32 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.util.Locale
 
+enum class VoiceRecognitionMode(val label: String) {
+    WHISPER_HF("Whisper ONNX"),
+    OFFLINE("Android")
+}
+
 data class VoiceEngineState(
+    val recognitionMode: VoiceRecognitionMode = VoiceRecognitionMode.WHISPER_HF,
     val isListening: Boolean = false,
+    val isTranscribing: Boolean = false,
+    val isDownloadingModel: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val isWhisperModelDownloaded: Boolean = false,
+    val downloadedSizeMb: Long = 0L,
+    val recordingSeconds: Int = 0,
+    val isHfTokenConfigured: Boolean = false,
     val isOnDeviceSupported: Boolean = false,
     val isRecognitionAvailable: Boolean = false,
     val selectedLanguageTag: String = "mg-MG",
@@ -23,6 +41,7 @@ data class VoiceEngineState(
     val partialText: String = "",
     val lastRawTranscript: String = "",
     val statusMessage: String? = null,
+    val isStatusError: Boolean = false,
     val ttsReady: Boolean = false
 )
 
@@ -30,8 +49,20 @@ class OfflineVoiceEngine(
     private val context: Context,
     private val onFinalSpoken: (String) -> Unit
 ) {
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val micCapture = WhisperHuggingFaceClient(context)
+    private val whisperOnnx = WhisperOnnxEngine(context)
+
     private val _state = MutableStateFlow(
         VoiceEngineState(
+            recognitionMode = if (whisperOnnx.isModelDownloaded() || whisperOnnx.isTokenConfigured()) {
+                VoiceRecognitionMode.WHISPER_HF
+            } else {
+                VoiceRecognitionMode.OFFLINE
+            },
+            isWhisperModelDownloaded = whisperOnnx.isModelDownloaded(),
+            downloadedSizeMb = whisperOnnx.getDownloadedSizeMb(),
+            isHfTokenConfigured = whisperOnnx.isTokenConfigured(),
             isOnDeviceSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
             } else {
@@ -60,23 +91,231 @@ class OfflineVoiceEngine(
         }
     }
 
+    fun setRecognitionMode(mode: VoiceRecognitionMode) {
+        if (_state.value.isListening) {
+            stopListening()
+        }
+        val downloaded = whisperOnnx.isModelDownloaded()
+        val needsToken = mode == VoiceRecognitionMode.WHISPER_HF && !downloaded && !whisperOnnx.isTokenConfigured()
+        val status = when {
+            needsToken -> "HF_TOKEN absent dans cette build pour télécharger ${WhisperOnnxEngine.MODEL_ID}."
+            mode == VoiceRecognitionMode.WHISPER_HF && !downloaded ->
+                "Modèle ONNX int8 prêt à être téléchargé depuis votre dépôt privé Hugging Face."
+            else -> null
+        }
+        _state.update {
+            it.copy(
+                recognitionMode = mode,
+                isWhisperModelDownloaded = downloaded,
+                downloadedSizeMb = whisperOnnx.getDownloadedSizeMb(),
+                statusMessage = status,
+                isStatusError = needsToken
+            )
+        }
+    }
+
     fun setLanguageTag(tag: String) {
-        _state.update { it.copy(selectedLanguageTag = tag, statusMessage = null) }
+        _state.update { it.copy(selectedLanguageTag = tag, statusMessage = null, isStatusError = false) }
+    }
+
+    fun downloadWhisperModel() {
+        val cur = _state.value
+        if (cur.isDownloadingModel || cur.isTranscribing) return
+        if (whisperOnnx.isModelDownloaded()) {
+            _state.update {
+                it.copy(
+                    isWhisperModelDownloaded = true,
+                    downloadedSizeMb = whisperOnnx.getDownloadedSizeMb(),
+                    statusMessage = "Modèle Whisper ONNX int8 déjà prêt hors-ligne.",
+                    isStatusError = false
+                )
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                isDownloadingModel = true,
+                downloadProgress = 0.02f,
+                statusMessage = "Connexion à Hugging Face (${WhisperOnnxEngine.MODEL_ID}/onnx-int8)…",
+                isStatusError = false
+            )
+        }
+
+        engineScope.launch {
+            val res = whisperOnnx.downloadModelIfNeeded { stage, progress ->
+                _state.update {
+                    it.copy(
+                        isDownloadingModel = true,
+                        downloadProgress = progress,
+                        statusMessage = "$stage (${(progress * 100).toInt()} %)",
+                        isStatusError = false
+                    )
+                }
+            }
+            when (res) {
+                is WhisperResult.Success -> _state.update {
+                    it.copy(
+                        isDownloadingModel = false,
+                        downloadProgress = 1f,
+                        isWhisperModelDownloaded = whisperOnnx.isModelDownloaded(),
+                        downloadedSizeMb = whisperOnnx.getDownloadedSizeMb(),
+                        statusMessage = "Whisper ONNX int8 téléchargé ! Fonctionne maintenant 100 % hors-ligne.",
+                        isStatusError = false
+                    )
+                }
+                is WhisperResult.Error -> _state.update {
+                    it.copy(
+                        isDownloadingModel = false,
+                        isWhisperModelDownloaded = whisperOnnx.isModelDownloaded(),
+                        downloadedSizeMb = whisperOnnx.getDownloadedSizeMb(),
+                        statusMessage = res.message,
+                        isStatusError = true
+                    )
+                }
+            }
+        }
     }
 
     fun startListening() {
         val current = _state.value
+        if (current.isTranscribing || current.isDownloadingModel) return
+
+        if (current.recognitionMode == VoiceRecognitionMode.WHISPER_HF) {
+            if (!whisperOnnx.isModelDownloaded()) {
+                downloadWhisperModel()
+                return
+            }
+            toggleWhisperListening()
+            return
+        }
+
         if (current.isListening) {
             stopListening()
             return
         }
 
+        startOfflineSpeechRecognizer(current)
+    }
+
+    private fun toggleWhisperListening() {
+        if (micCapture.isRecording()) {
+            val (pcm, hasAudio) = micCapture.stopRecordingAndGetPcm()
+            submitWhisperPcm(pcm, hasAudio)
+            return
+        }
+
+        val started = micCapture.startRecording(
+            onRms = { level ->
+                _state.update { it.copy(rmsLevel = level) }
+            },
+            onDurationSec = { sec ->
+                _state.update { it.copy(recordingSeconds = sec) }
+            },
+            onAutoStopped = { pcm, hasAudio ->
+                engineScope.launch {
+                    submitWhisperPcm(pcm, hasAudio)
+                }
+            },
+            onError = { err ->
+                _state.update {
+                    it.copy(
+                        isListening = false,
+                        isTranscribing = false,
+                        recordingSeconds = 0,
+                        rmsLevel = 0f,
+                        statusMessage = err,
+                        isStatusError = true
+                    )
+                }
+            }
+        )
+        if (started) {
+            _state.update {
+                it.copy(
+                    isListening = true,
+                    recordingSeconds = 0,
+                    partialText = "",
+                    rmsLevel = 0.08f,
+                    statusMessage = "Parlez en Malagasy… (arrêt auto au silence ou appuyez Stop)",
+                    isStatusError = false
+                )
+            }
+        }
+    }
+
+    private fun submitWhisperPcm(pcmFloat: FloatArray, hasAudio: Boolean) {
+        if (!hasAudio) {
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    isTranscribing = false,
+                    recordingSeconds = 0,
+                    rmsLevel = 0f,
+                    statusMessage = "Aucun son capté par le micro (signal nul). Vérifiez le micro ou testez sur téléphone.",
+                    isStatusError = true
+                )
+            }
+            return
+        }
+        if (pcmFloat.size < 5000) {
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    isTranscribing = false,
+                    recordingSeconds = 0,
+                    rmsLevel = 0f,
+                    statusMessage = "Enregistrement trop court : parlez au moins 1 seconde.",
+                    isStatusError = true
+                )
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                isListening = false,
+                isTranscribing = true,
+                recordingSeconds = 0,
+                rmsLevel = 0f,
+                statusMessage = "Transcription locale Whisper ONNX int8…",
+                isStatusError = false
+            )
+        }
+        engineScope.launch {
+            when (val result = whisperOnnx.transcribePcm(pcmFloat)) {
+                is WhisperResult.Success -> {
+                    _state.update {
+                        it.copy(
+                            isTranscribing = false,
+                            lastRawTranscript = result.text,
+                            statusMessage = "Whisper ONNX : \"${result.text}\"",
+                            isStatusError = false
+                        )
+                    }
+                    onFinalSpoken(result.text)
+                }
+                is WhisperResult.Error -> {
+                    _state.update {
+                        it.copy(
+                            isTranscribing = false,
+                            statusMessage = result.message,
+                            isStatusError = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startOfflineSpeechRecognizer(current: VoiceEngineState) {
         val recognizer = createRecognizer()
         if (recognizer == null) {
             _state.update {
                 it.copy(
                     isListening = false,
-                    statusMessage = "Aucun module vocal hors-ligne détecté sur cet appareil. Tapez ou générez du texte ci-dessous."
+                    statusMessage = "Aucun module vocal Android détecté. Utilisez Whisper ONNX ou tapez ci-dessous.",
+                    isStatusError = true
                 )
             }
             return
@@ -92,7 +331,8 @@ class OfflineVoiceEngine(
                         isListening = true,
                         partialText = "",
                         rmsLevel = 0f,
-                        statusMessage = "Parlez maintenant (${it.selectedLanguageTag})…"
+                        statusMessage = "Parlez maintenant (${it.selectedLanguageTag})…",
+                        isStatusError = false
                     )
                 }
             }
@@ -112,17 +352,17 @@ class OfflineVoiceEngine(
 
             override fun onError(error: Int) {
                 val msg = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH -> "Aucune parole reconnue. Essayez en Français (fr-FR) ou parlez plus près."
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Aucune parole reconnue. Essayez Whisper ONNX ou parlez plus près."
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Silence détecté, réessayez."
                     SpeechRecognizer.ERROR_AUDIO -> "Erreur microphone."
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Permission microphone requise."
                     SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
                     SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-                        "Pack hors-ligne absent pour cette langue. Essayez fr-FR ou utilisez le générateur Malagasy."
-                    else -> "Reconnaissance vocale hors-ligne indisponible (code $error)."
+                        "Pack hors-ligne absent pour cette langue. Utilisez Whisper ONNX ou fr-FR."
+                    else -> "Reconnaissance vocale Android indisponible (code $error)."
                 }
                 _state.update {
-                    it.copy(isListening = false, rmsLevel = 0f, statusMessage = msg)
+                    it.copy(isListening = false, rmsLevel = 0f, statusMessage = msg, isStatusError = true)
                 }
             }
 
@@ -135,7 +375,8 @@ class OfflineVoiceEngine(
                         rmsLevel = 0f,
                         partialText = "",
                         lastRawTranscript = best,
-                        statusMessage = if (best.isBlank()) "Aucun mot capté" else "Voix captée : \"$best\""
+                        statusMessage = if (best.isBlank()) "Aucun mot capté" else "Voix captée : \"$best\"",
+                        isStatusError = best.isBlank()
                     )
                 }
                 if (best.isNotBlank()) {
@@ -165,21 +406,33 @@ class OfflineVoiceEngine(
         }
 
         try {
-            _state.update { it.copy(isListening = true, statusMessage = "Activation du micro hors-ligne…") }
+            _state.update {
+                it.copy(
+                    isListening = true,
+                    statusMessage = "Activation du micro hors-ligne…",
+                    isStatusError = false
+                )
+            }
             recognizer.startListening(intent)
         } catch (e: Exception) {
             _state.update {
                 it.copy(
                     isListening = false,
-                    statusMessage = e.message ?: "Impossible de démarrer la reconnaissance vocale"
+                    statusMessage = e.message ?: "Impossible de démarrer la reconnaissance vocale",
+                    isStatusError = true
                 )
             }
         }
     }
 
     fun stopListening() {
+        if (micCapture.isRecording()) {
+            val (pcm, hasAudio) = micCapture.stopRecordingAndGetPcm()
+            submitWhisperPcm(pcm, hasAudio)
+            return
+        }
         runCatching { speechRecognizer?.stopListening() }
-        _state.update { it.copy(isListening = false, rmsLevel = 0f) }
+        _state.update { it.copy(isListening = false, recordingSeconds = 0, rmsLevel = 0f) }
     }
 
     fun speak(text: String) {
@@ -200,6 +453,9 @@ class OfflineVoiceEngine(
     }
 
     fun release() {
+        micCapture.stopAndDiscard()
+        whisperOnnx.release()
+        engineScope.cancel()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         runCatching {

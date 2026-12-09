@@ -159,11 +159,14 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
                         modelLoadState = modelLoadState,
                         handMatcher = viewModel.handMatcher,
                         handAnalyzer = viewModel.handAnalyzer,
+                        ttsReady = voiceState.ttsReady,
                         onRetryModelLoad = viewModel::preloadHandModel,
                         onOpenSignDetail = { signId ->
                             viewModel.openSign(signId)
                             navController.navigate("detail/$signId")
                         },
+                        onTranslateSigns = viewModel::translateSignedSequence,
+                        onSpeakText = viewModel::speakPhrase,
                         onSendToSequence = { phrase ->
                             viewModel.onSequenceInputChange(phrase)
                             currentTab = MainTab.SEQUENCE
@@ -191,6 +194,8 @@ fun SignMadaApp(viewModel: SignViewModel = viewModel()) {
                         onGeneratePhrases = viewModel::generateMalagasyPhrases,
                         onUseGeneratedPhrase = viewModel::useGeneratedPhrase,
                         onToggleVoiceMic = viewModel::toggleVoiceListening,
+                        onDownloadWhisperModel = viewModel::downloadWhisperModel,
+                        onSelectVoiceMode = viewModel::setVoiceRecognitionMode,
                         onSelectVoiceLanguage = viewModel::setVoiceLanguage,
                         onSpeakText = viewModel::speakPhrase,
                         onOpenSign = { entry ->
